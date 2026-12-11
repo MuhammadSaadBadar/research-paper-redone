@@ -2,47 +2,34 @@
 """
 Quick test script to verify the pipeline works
 """
+import os
+os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
+
 import torch
 import torch.nn as nn
 import torch.optim as optim
 from torch.utils.data import DataLoader, Dataset
-from torchtext.datasets import IMDB
-from torchtext.data.utils import get_tokenizer
-from torchtext.vocab import build_vocab_from_iterator
 from collections import Counter
 from tqdm import tqdm
 import time
+
+from reproduce import basic_english_tokenize, load_imdb_data
 
 DEVICE = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
 print(f"Device: {DEVICE}")
 
 # Quick test with small subset
 print("Loading IMDB (small subset)...")
-train_iter = IMDB(split='train')
-texts, labels = [], []
-for label, text in train_iter:
-    texts.append(text.lower())
-    labels.append(1 if label == 'pos' else 0)
-    if len(texts) >= 2000:
-        break
-
-test_iter = IMDB(split='test')
-test_texts, test_labels = [], []
-for label, text in test_iter:
-    test_texts.append(text.lower())
-    test_labels.append(1 if label == 'pos' else 0)
-    if len(test_texts) >= 500:
-        break
+texts, labels, test_texts, test_labels = load_imdb_data(max_samples=2000)
 
 print(f"Train: {len(texts)}, Test: {len(test_texts)}")
 
 # Build vocab
-tokenizer = get_tokenizer('basic_english')
 counter = Counter()
 for text in texts:
-    counter.update(tokenizer(text))
+    counter.update(basic_english_tokenize(text))
 
-vocab = {'<pad>': 0, '那些': 1}
+vocab = {'<pad>': 0, '<unk>': 1}
 for i, (word, _) in enumerate(counter.most_common(5000)):
     vocab[word] = i + 2
 
@@ -60,7 +47,7 @@ class SimpleDataset(Dataset):
         return len(self.texts)
     
     def __getitem__(self, idx):
-        tokens = self.texts[idx].split()[:self.max_len]
+        tokens = basic_english_tokenize(self.texts[idx])[:self.max_len]
         indices = [self.vocab.get(t, 1) for t in tokens]
         if len(indices) < self.max_len:
             indices += [0] * (self.max_len - len(indices))

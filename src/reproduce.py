@@ -5,13 +5,13 @@ Authors: Mohammed Qorich, Rajae El Ouazzani
 Journal: IAES International Journal of Artificial Intelligence (Q3), Vol. 13, No. 1, March 2024
 """
 
+import os
+os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
+
 import torch
 import torch.nn as nn
 import torch.optim as optim
 from torch.utils.data import DataLoader, Dataset
-from torchtext.datasets import IMDB, RottenTomatoes
-from torchtext.data.utils import get_tokenizer
-from torchtext.vocab import build_vocab_from_iterator
 import numpy as np
 import pandas as pd
 from sklearn.model_selection import train_test_split
@@ -20,11 +20,57 @@ import matplotlib.pyplot as plt
 import seaborn as sns
 from tqdm import tqdm
 import time
-import os
+import re
 import json
+import random
+import tarfile
+import urllib.request
 from collections import Counter
 
+# Project paths (work whether run from repo root or src/)
+PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+DATA_DIR = os.path.join(PROJECT_ROOT, "data")
+RESULTS_DIR = os.path.join(PROJECT_ROOT, "results")
+
+IMDB_URL = "https://ai.stanford.edu/~amaas/data/sentiment/aclImdb_v1.tar.gz"
+RT_URL = "https://www.cs.cornell.edu/people/pabo/movie-review-data/rt-polaritydata.tar.gz"
+
+_BASIC_ENGLISH_PATTERNS = [
+    (re.compile(r"\'"), " '  "),
+    (re.compile(r"\""), ""),
+    (re.compile(r"\."), " . "),
+    (re.compile(r"<br\s*/?>"), " "),
+    (re.compile(r","), " , "),
+    (re.compile(r"\("), " ( "),
+    (re.compile(r"\)"), " ) "),
+    (re.compile(r"!"), " ! "),
+    (re.compile(r"\?"), " ? "),
+    (re.compile(r";"), " "),
+    (re.compile(r":"), " "),
+    (re.compile(r"\s+"), " "),
+]
+
+
+def basic_english_tokenize(text):
+    """Pure-Python equivalent of torchtext's basic_english tokenizer."""
+    text = text.lower()
+    for pattern, repl in _BASIC_ENGLISH_PATTERNS:
+        text = pattern.sub(repl, text)
+    return text.split()
+
+
+def _download_and_extract(url, archive_path, extract_dir):
+    """Download a .tar.gz archive if missing and extract it."""
+    os.makedirs(extract_dir, exist_ok=True)
+    if not os.path.exists(archive_path):
+        print(f"Downloading {url} -> {archive_path} ...")
+        urllib.request.urlretrieve(url, archive_path)
+    print(f"Extracting {archive_path} ...")
+    with tarfile.open(archive_path, "r:gz") as tar:
+        tar.extractall(path=extract_dir)
+
 # Set seeds for reproducibility
+random.seed(42)
 torch.manual_seed(42)
 np.random.seed(42)
 torch.backends.cudnn.deterministic = True
@@ -110,7 +156,7 @@ class TextDataset(Dataset):
         label = self.labels[idx]
         
         # Tokenize and convert to indices
-        tokens = text.split()[:self.max_len]
+        tokens = basic_english_tokenize(text)[:self.max_len]
         indices = [self.vocab.get(token, self.vocab.get('<unk>', 1)) for token in tokens]
         
         # Pad
@@ -120,87 +166,123 @@ class TextDataset(Dataset):
         return torch.tensor(indices, dtype=torch.long), torch.tensor(label, dtype=torch.long)
 
 
+def _sample_balanced(pos_texts, neg_texts, max_samples=None, seed=42):
+    """Return deterministically shuffled, class-balanced (texts, labels)."""
+    rng = random.Random(seed)
+    pos = list(pos_texts)
+    neg = list(neg_texts)
+    rng.shuffle(pos)
+    rng.shuffle(neg)
+
+    if max_samples:
+        per_class = max_samples // 2
+        pos = pos[:per_class]
+        neg = neg[: max_samples - len(pos)]
+
+    samples = [(t, 1) for t in pos] + [(t, 0) for t in neg]
+    rng.shuffle(samples)
+    return [s[0] for s in samples], [s[1] for s in samples]
+
+
+def _load_or_build_imdb_cache():
+    """Load all labeled IMDB reviews into a fast single-file JSON cache."""
+    cache_path = os.path.join(DATA_DIR, "imdb_cache.json")
+    if os.path.isfile(cache_path):
+        with open(cache_path, "r", encoding="utf-8") as f:
+            return json.load(f)
+
+    os.makedirs(DATA_DIR, exist_ok=True)
+    imdb_dir = os.path.join(DATA_DIR, "aclImdb")
+    expected_splits = ("train/pos", "train/neg", "test/pos", "test/neg")
+
+    # Use extracted directory only if all 4 labeled splits are complete
+    extracted_complete = all(
+        os.path.isdir(os.path.join(imdb_dir, *sp.split("/")))
+        and len(os.listdir(os.path.join(imdb_dir, *sp.split("/")))) >= 12000
+        for sp in expected_splits
+    )
+
+    splits = {sp: [] for sp in expected_splits}
+    if extracted_complete:
+        for sp in expected_splits:
+            d = os.path.join(imdb_dir, *sp.split("/"))
+            for fname in sorted(os.listdir(d)):
+                if fname.endswith(".txt"):
+                    with open(os.path.join(d, fname), "r", encoding="utf-8", errors="replace") as f:
+                        splits[sp].append(f.read().strip().lower())
+    else:
+        archive_path = os.path.join(DATA_DIR, "aclImdb_v1.tar.gz")
+        if not os.path.isfile(archive_path):
+            print(f"Downloading {IMDB_URL} -> {archive_path} ...")
+            urllib.request.urlretrieve(IMDB_URL, archive_path)
+        print(f"Reading labeled IMDB splits from {archive_path} (first-time cache build)...")
+        with tarfile.open(archive_path, "r:gz") as tar:
+            for member in tar:
+                if not member.isfile() or not member.name.endswith(".txt"):
+                    continue
+                parts = member.name.split("/")
+                if len(parts) >= 4:
+                    key = f"{parts[1]}/{parts[2]}"
+                    if key in splits:
+                        fobj = tar.extractfile(member)
+                        if fobj is not None:
+                            splits[key].append(fobj.read().decode("utf-8", errors="replace").strip().lower())
+
+    with open(cache_path, "w", encoding="utf-8") as f:
+        json.dump(splits, f)
+    return splits
+
+
 def load_imdb_data(max_samples=None):
-    """Load IMDB dataset using torchtext"""
+    """Load balanced IMDB train/test splits (auto-downloading & caching if needed)."""
     print("Loading IMDB dataset...")
-    train_iter = IMDB(split='train')
-    test_iter = IMDB(split='test')
-    
-    train_texts, train_labels = [], []
-    for label, text in train_iter:
-        train_texts.append(text.lower())
-        train_labels.append(1 if label == 'pos' else 0)
-        if max_samples and len(train_texts) >= max_samples:
-            break
-    
-    test_texts, test_labels = [], []
-    for label, text in test_iter:
-        test_texts.append(text.lower())
-        test_labels.append(1 if label == 'pos' else 0)
-        if max_samples and len(test_texts) >= max_samples // 4:
-            break
-    
+    splits = _load_or_build_imdb_cache()
+
+    test_limit = max_samples // 4 if max_samples else None
+    train_texts, train_labels = _sample_balanced(splits["train/pos"], splits["train/neg"], max_samples, seed=42)
+    test_texts, test_labels = _sample_balanced(splits["test/pos"], splits["test/neg"], test_limit, seed=43)
+
     print(f"IMDB: {len(train_texts)} train, {len(test_texts)} test")
     return train_texts, train_labels, test_texts, test_labels
 
 
 def load_rotten_tomatoes_data(max_samples=None):
-    """Load Rotten Tomatoes dataset using torchtext"""
+    """Load Rotten Tomatoes polarity dataset from local files (downloading if needed)."""
     print("Loading Rotten Tomatoes dataset...")
-    try:
-        train_iter = RottenTomatoes(split='train')
-        test_iter = RottenTomatoes(split='test')
-    except:
-        # Fallback: create from raw files if torchtext version doesn't have it
-        print("Using fallback for Rotten Tomatoes...")
-        return load_rt_fallback(max_samples)
-    
-    train_texts, train_labels = [], []
-    for label, text in train_iter:
-        train_texts.append(text.lower())
-        train_labels.append(label)
-        if max_samples and len(train_texts) >= max_samples:
-            break
-    
-    test_texts, test_labels = [], []
-    for label, text in test_iter:
-        test_texts.append(text.lower())
-        test_labels.append(label)
-        if max_samples and len(test_texts) >= max_samples // 4:
-            break
-    
-    print(f"RottenTomatoes: {len(train_texts)} train, {len(test_texts)} test")
-    return train_texts, train_labels, test_texts, test_labels
+    rt_dir = os.path.join(DATA_DIR, "rt-polaritydata")
+    archive_path = os.path.join(DATA_DIR, "rt-polaritydata.tar.gz")
 
+    if not os.path.isfile(os.path.join(rt_dir, "rt-polarity.pos")):
+        try:
+            _download_and_extract(RT_URL, archive_path, DATA_DIR)
+        except Exception as exc:
+            print(f"Could not obtain Rotten Tomatoes dataset ({exc}), using dummy data...")
+            return create_dummy_data('rt', max_samples)
 
-def load_rt_fallback(max_samples=None):
-    """Load Rotten Tomatoes from extracted files"""
-    rt_path = "data/rt-polaritydata"
-    if not os.path.exists(rt_path):
-        print("Rotten Tomatoes data not found, creating dummy data...")
-        return create_dummy_data('rt', max_samples)
-    
     texts, labels = [], []
     for fname, label in [('rt-polarity.pos', 1), ('rt-polarity.neg', 0)]:
-        fpath = os.path.join(rt_path, fname)
+        fpath = os.path.join(rt_dir, fname)
         if os.path.exists(fpath):
             with open(fpath, 'r', encoding='latin-1') as f:
                 for line in f:
                     texts.append(line.strip().lower())
                     labels.append(label)
-    
-    # Split
+
+    if not texts:
+        print("Rotten Tomatoes data empty, creating dummy data...")
+        return create_dummy_data('rt', max_samples)
+
     train_texts, test_texts, train_labels, test_labels = train_test_split(
         texts, labels, test_size=0.2, random_state=42, stratify=labels
     )
-    
+
     if max_samples:
         train_texts = train_texts[:max_samples]
         train_labels = train_labels[:max_samples]
-        test_texts = test_texts[:max_samples//4]
-        test_labels = test_labels[:max_samples//4]
-    
-    print(f"RottenTomatoes (fallback): {len(train_texts)} train, {len(test_texts)} test")
+        test_texts = test_texts[: max_samples // 4]
+        test_labels = test_labels[: max_samples // 4]
+
+    print(f"RottenTomatoes: {len(train_texts)} train, {len(test_texts)} test")
     return train_texts, train_labels, test_texts, test_labels
 
 
@@ -225,15 +307,14 @@ def create_dummy_data(name, max_samples=None):
 
 def build_vocab(texts, max_size=MAX_VOCAB_SIZE):
     """Build vocabulary from texts"""
-    tokenizer = get_tokenizer('basic_english')
     counter = Counter()
     for text in texts:
-        counter.update(tokenizer(text))
-    
+        counter.update(basic_english_tokenize(text))
+
     vocab = {'<pad>': 0, '<unk>': 1}
     for i, (word, _) in enumerate(counter.most_common(max_size - 2)):
         vocab[word] = i + 2
-    
+
     print(f"Vocabulary size: {len(vocab)}")
     return vocab
 
@@ -363,7 +444,7 @@ def run_experiment(dataset_name, train_texts, train_labels, test_texts, test_lab
     return results, vocab
 
 
-def save_results(all_results, output_dir="results"):
+def save_results(all_results, output_dir=RESULTS_DIR):
     """Save results to JSON and create comparison plots"""
     os.makedirs(output_dir, exist_ok=True)
     

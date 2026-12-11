@@ -39,6 +39,7 @@ ENV/
 data/aclImdb/
 data/test_imdb/
 data/rt-polaritydata/
+data/*.json
 .data/
 src/.data/
 *.tar.gz

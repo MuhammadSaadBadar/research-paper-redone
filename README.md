@@ -39,7 +39,6 @@ text_classification_reproduction/
 ```bash
 cd text_classification_reproduction
 pip install -r src/requirements.txt
-python -m spacy download en_core_web_sm
 ```
 
 ## Running the Reproduction
@@ -102,11 +101,10 @@ Paper's Table 1 (State-of-the-art comparison):
 
 ## Requirements
 
-- Python 3.8+
+- Python 3.8+ (tested on Python 3.13)
 - PyTorch 2.0+
-- torchtext 0.6.0 (legacy API)
-- spaCy + en_core_web_sm
-- GloVe embeddings (auto-downloaded)
+- NumPy, Pandas, scikit-learn, Matplotlib, Seaborn, tqdm
+- *(No `torchtext` required for `reproduce.py`, `quick_test.py`, or `fast_test.py`; datasets are loaded directly from `data/` and auto-downloaded if missing.)*
 
 ## License
 
